@@ -1,0 +1,53 @@
+{
+    "name": "paymos-labs/gravityforms-paymos",
+    "description": "Paymos Payments add-on for Gravity Forms: accept USDT, USDC, USD1, DAI, and gold-backed XAUT via Paymos Hosted Checkout and HMAC-SHA256 signed webhooks.",
+    "type": "wordpress-plugin",
+    "license": "GPL-2.0-or-later",
+    "homepage": "https://paymos.io/docs/overview",
+    "keywords": [
+        "wordpress",
+        "gravity-forms",
+        "payments",
+        "stablecoins",
+        "usdt",
+        "usdc",
+        "xaut",
+        "paymos"
+    ],
+    "authors": [
+        {
+            "name": "Alex Volkov",
+            "email": "alex@paymos.io",
+            "homepage": "https://paymos.io/",
+            "role": "Maintainer"
+        }
+    ],
+    "support": {
+        "email": "support@paymos.io",
+        "issues": "https://github.com/Paymos-labs/gravityforms-paymos/issues",
+        "source": "https://github.com/Paymos-labs/gravityforms-paymos",
+        "docs": "https://paymos.io/docs/overview"
+    },
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*",
+        "ext-hash": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^10.5 || ^11.0"
+    },
+    "suggest": {
+        "ext-curl": "Recommended HTTPS transport when running outside WordPress HTTP API.",
+        "ext-mbstring": "Recommended for fast multibyte UTF-8 length and truncation helpers."
+    },
+    "autoload": {
+        "classmap": [
+            "includes/"
+        ]
+    },
+    "scripts": {
+        "lint": "php -l gravityforms-paymos.php && php -r \"foreach (glob('{includes,tests,tests/Stubs}/*.php', GLOB_BRACE) as \\$f) { passthru('php -l ' . escapeshellarg(\\$f), \\$rc); if (\\$rc !== 0) exit(\\$rc); }\"",
+        "test": "phpunit",
+        "test:standalone": "php tests/run_tests.php"
+    }
+}
