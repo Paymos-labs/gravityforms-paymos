@@ -2,7 +2,7 @@
 Contributors: paymos
 Tags: gravity forms, payments, stablecoins, usdt, usdc
 Requires at least: 6.2
-Tested up to: 6.8
+Tested up to: 7.2
 Requires PHP: 8.1
 Stable tag: 1.0.0
 License: GPLv2 or later
