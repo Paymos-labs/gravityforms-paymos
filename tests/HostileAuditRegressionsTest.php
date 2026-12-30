@@ -57,6 +57,35 @@ final class HostileAuditRegressionsTest extends TestCase
     }
 
     /**
+     * Install a deterministic mock Paymos_GF_Client answering GET /v1/invoices/{id} for reverse-verification.
+     *
+     * @param array<string, array<string, mixed>> $invoices
+     */
+    private function seedReverseVerifyClient(array $invoices): void
+    {
+        $this->addon->set_client_override(new Paymos_GF_Client(
+            'pk_test_audit',
+            'sk_test_audit_sec',
+            'prj_audit_1',
+            Paymos_GF_Catalog::API_BASE_URL,
+            15,
+            static function (string $method, string $url) use ($invoices): array {
+                if ($method === 'GET' && preg_match('#/v1/invoices/([^/?]+)\z#', $url, $m) === 1) {
+                    $invId = $m[1];
+                    if (isset($invoices[$invId])) {
+                        return ['status' => 200, 'body' => json_encode($invoices[$invId], JSON_THROW_ON_ERROR)];
+                    }
+                }
+
+                return ['status' => 404, 'body' => '{"detail":"not found"}'];
+            },
+            static fn(): int => 1700000000,
+            false,
+            0
+        ));
+    }
+
+    /**
      * [CRITICAL C-1] Atomic per-event add_option dedup, atomic per-entry lock, and per-invoice option map.
      */
     public function testC1AtomicPerEventDedupPerEntryLockAndPerInvoiceMapping(): void
@@ -82,6 +111,15 @@ final class HostileAuditRegressionsTest extends TestCase
         // Per-entry lock contention returns 503 AND releases event dedup lock so retry succeeds
         $this->seedDefaultSettings();
         $this->seedBoundEntry(501, 3, 'inv_lock_501');
+        $this->seedReverseVerifyClient([
+            'inv_lock_501' => [
+                'invoice_id' => 'inv_lock_501',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-3-501', 'amount' => '25.00', 'currency' => 'USD'],
+            ],
+        ]);
 
         $body = json_encode([
             'event_id'    => 'evt_lock_test_501',
@@ -238,6 +276,15 @@ final class HostileAuditRegressionsTest extends TestCase
 
         $this->seedDefaultSettings();
         $this->seedBoundEntry(701, 2, 'inv_h1_701');
+        $this->seedReverseVerifyClient([
+            'inv_h1_701' => [
+                'invoice_id' => 'inv_h1_701',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-2-701', 'amount' => '25.00', 'currency' => 'USD'],
+            ],
+        ]);
 
         $body = json_encode([
             'event_id'    => 'evt_h1_701',
@@ -512,6 +559,19 @@ final class HostileAuditRegressionsTest extends TestCase
             Paymos_GF_Catalog::API_BASE_URL,
             15,
             static function (string $m, string $u, array $h, string $body) use (&$capturedPayload, &$returnMismatchedUrl): array {
+                if ($m === 'GET' && str_ends_with($u, '/v1/invoices/inv_hook_802')) {
+                    return [
+                        'status' => 200,
+                        'body'   => json_encode([
+                            'invoice_id' => 'inv_hook_802',
+                            'project_id' => 'prj_audit_1',
+                            'status'     => 'paid',
+                            'is_test'    => true,
+                            'order'      => ['external_id' => 'gf-9-802', 'amount' => '25.00', 'currency' => 'USD'],
+                        ], JSON_THROW_ON_ERROR),
+                    ];
+                }
+
                 $capturedPayload = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
                 $payUrl = $returnMismatchedUrl
                     ? 'https://checkout.paymos.io/invoice/inv_different_999'
@@ -789,6 +849,15 @@ final class HostileAuditRegressionsTest extends TestCase
         // 3. Invoice-to-entry lookup works when webhook omits external_order_id and wp_options returns "951" string
         $this->seedDefaultSettings();
         $this->seedBoundEntry(951, 8, 'inv_mysql_951');
+        $this->seedReverseVerifyClient([
+            'inv_mysql_951' => [
+                'invoice_id' => 'inv_mysql_951',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-8-951', 'amount' => '25.00', 'currency' => 'USD'],
+            ],
+        ]);
         $invKey = GF_Paymos_AddOn::invoiceMapOptionKey('inv_mysql_951');
         self::assertSame('951', get_option($invKey));
 
@@ -847,5 +916,604 @@ final class HostileAuditRegressionsTest extends TestCase
         // Worker B finishes and releases with $tokenB -> lock cleanly deleted!
         $this->addon->release_entry_lock($entryId, (string) $tokenB);
         self::assertFalse(get_option($lockKey, false));
+    }
+
+    /**
+     * [D8-06] Commit-aware dedup store (acquired / in_progress / committed, HTTP 409 on in_progress,
+     * owner-fenced commit/release) and terminal status guards (Refunded/Voided/Failed/Paid).
+     */
+    public function testD806CommitAwareDedupHttp409InProgressAndTerminalStatusGuards(): void
+    {
+        // 1. Two-phase lease lifecycle across BOTH WP options and in-memory stores
+        foreach ([true, false] as $useWp) {
+            GF_Paymos_Test_State::reset();
+            $store = new Paymos_GF_Event_Dedup_Store($useWp);
+            $label = $useWp ? 'wp_options' : 'memory';
+
+            // Worker A acquires short-lived in_progress lease (60s)
+            $leaseA = $store->acquire_lease('evt_d806_race', 1700000000);
+            self::assertSame(Paymos_GF_Event_Dedup_Store::STATUS_ACQUIRED, $leaseA['status'], "{$label}: Worker A must acquire");
+            self::assertTrue(is_string($leaseA['token']) && strlen($leaseA['token']) === 32);
+
+            // Concurrent Worker B observes in_progress (NOT committed)
+            $leaseB = $store->acquire_lease('evt_d806_race', 1700000010);
+            self::assertSame(Paymos_GF_Event_Dedup_Store::STATUS_IN_PROGRESS, $leaseB['status'], "{$label}: Worker B must see in_progress");
+            self::assertNull($leaseB['token']);
+
+            // Worker A stalls past 60s lease; Worker C reclaims at t+61
+            $leaseC = $store->acquire_lease('evt_d806_race', 1700000061);
+            self::assertSame(Paymos_GF_Event_Dedup_Store::STATUS_ACQUIRED, $leaseC['status'], "{$label}: Worker C must reclaim expired lease");
+            self::assertNotSame($leaseA['token'], $leaseC['token']);
+
+            // Stalled Worker A owner-fenced release/commit MUST NOT disturb Worker C
+            $store->release('evt_d806_race', $leaseA['token']);
+            self::assertSame(
+                Paymos_GF_Event_Dedup_Store::STATUS_IN_PROGRESS,
+                $store->acquire_lease('evt_d806_race', 1700000070)['status'],
+                "{$label}: wrong-owner release must not remove Worker C lease"
+            );
+            self::assertFalse(
+                $store->commit('evt_d806_race', $leaseA['token'], 1700000070),
+                "{$label}: wrong-owner commit must fail"
+            );
+
+            // Worker C commits -> 7d TTL; subsequent acquire sees committed; owner-fenced release NEVER deletes committed
+            self::assertTrue($store->commit('evt_d806_race', (string) $leaseC['token'], 1700000075));
+            self::assertSame(
+                Paymos_GF_Event_Dedup_Store::STATUS_COMMITTED,
+                $store->acquire_lease('evt_d806_race', 1700000080)['status'],
+                "{$label}: committed slot must report committed"
+            );
+            $store->release('evt_d806_race', $leaseC['token']);
+            self::assertSame(
+                Paymos_GF_Event_Dedup_Store::STATUS_COMMITTED,
+                $store->acquire_lease('evt_d806_race', 1700000090)['status'],
+                "{$label}: owner-fenced release must never delete committed slot"
+            );
+        }
+
+        // 2. End-to-end HTTP 409 webhook_in_progress when event is in-flight, and 200 duplicate after commit
+        GF_Paymos_Test_State::reset();
+        GF_Paymos_AddOn::reset_instance();
+        $this->addon = GF_Paymos_AddOn::get_instance();
+        $this->addon->set_clock(static fn(): int => 1700000000);
+        $dedupStore = new Paymos_GF_Event_Dedup_Store(true);
+        $this->addon->set_dedup_store($dedupStore);
+        $this->seedDefaultSettings();
+        $this->seedBoundEntry(970, 8, 'inv_d806_970');
+
+        $paidBody = json_encode([
+            'event_id'    => 'evt_d806_inflight_970',
+            'event_type'  => 'invoice.paid',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => [
+                'invoice_id' => 'inv_d806_970',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-8-970', 'amount' => '25.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $sig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $paidBody);
+        $headers = ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig];
+
+        // Pre-acquire in_progress lease to simulate active concurrent Worker A
+        $inFlightLease = $dedupStore->acquire_lease('evt_d806_inflight_970', 1700000000);
+        self::assertSame(Paymos_GF_Event_Dedup_Store::STATUS_ACQUIRED, $inFlightLease['status']);
+
+        $inFlightResp = $this->addon->process_webhook_http_request('POST', $paidBody, $headers, 1700000005);
+        self::assertSame(409, $inFlightResp['status'], 'Concurrent in_progress delivery must return HTTP 409');
+        self::assertSame('webhook_in_progress', json_decode($inFlightResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertSame('Processing', GF_Paymos_Test_State::$entries[970]['payment_status']);
+
+        // Worker A commits -> replay returns HTTP 200 duplicate: true
+        self::assertTrue($dedupStore->commit('evt_d806_inflight_970', (string) $inFlightLease['token'], 1700000006));
+        $committedResp = $this->addon->process_webhook_http_request('POST', $paidBody, $headers, 1700000007);
+        self::assertSame(200, $committedResp['status']);
+        self::assertTrue(json_decode($committedResp['body'], true, 16, JSON_THROW_ON_ERROR)['duplicate']);
+
+        // 3. Pending notes blocked on Failed/Paid/Refunded/Voided; complete_payment blocked on Refunded/Voided
+        foreach (['Failed', 'Paid', 'Refunded', 'Voided'] as $idx => $status) {
+            $eId = 980 + $idx;
+            $invId = 'inv_d806_term_' . $eId;
+            $this->seedBoundEntry($eId, 8, $invId);
+            GF_Paymos_Test_State::$entries[$eId]['payment_status'] = $status;
+
+            $notesBefore = count(GF_Paymos_Test_State::$notes);
+            $pendingBody = json_encode([
+                'event_id'    => 'evt_d806_pend_' . $eId,
+                'event_type'  => 'invoice.confirming',
+                'version'     => 1,
+                'occurred_at' => 1700000000,
+                'data'        => [
+                    'invoice_id' => $invId,
+                    'project_id' => 'prj_audit_1',
+                    'status'     => 'confirming',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => "gf-8-{$eId}"],
+                ],
+            ], JSON_THROW_ON_ERROR);
+            $pSig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $pendingBody);
+            $pRes = $this->addon->process_webhook_http_request('POST', $pendingBody, [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => $pSig,
+            ], 1700000000);
+            self::assertSame(200, $pRes['status']);
+            self::assertSame($notesBefore, count(GF_Paymos_Test_State::$notes), "Pending note must be skipped on terminal status {$status}");
+        }
+    }
+
+    /**
+     * [R5-A7-04] Terminal 'Failed'/'Cancelled' guard on invoice.paid/paid_over + mandatory
+     * reverse-verification GET /v1/invoices/{id} mismatch & 404 rejection (and 0 GET on paid_late).
+     */
+    public function testR5A704ReverseVerificationMismatchesAndTerminalFailedCancelledGuard(): void
+    {
+        $this->seedDefaultSettings();
+        $this->seedBoundEntry(990, 8, 'inv_r5a704_990', '50.00', 'USD', '1');
+
+        $webhookBody = json_encode([
+            'event_id'    => 'evt_r5a704_rev_1',
+            'event_type'  => 'invoice.paid',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => [
+                'invoice_id' => 'inv_r5a704_990',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-8-990', 'amount' => '50.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $sig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $webhookBody);
+        $headers = ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig];
+
+        $goodAuth = [
+            'invoice_id' => 'inv_r5a704_990',
+            'project_id' => 'prj_audit_1',
+            'status'     => 'paid',
+            'is_test'    => true,
+            'order'      => ['external_id' => 'gf-8-990', 'amount' => '50.00', 'currency' => 'USD'],
+        ];
+
+        $mismatchPayloads = [
+            'status_mismatch'      => array_merge($goodAuth, ['status' => 'awaiting_payment']),
+            'is_test_mismatch'     => array_merge($goodAuth, ['is_test' => false]),
+            'project_id_mismatch'  => array_merge($goodAuth, ['project_id' => 'prj_other_9']),
+            'amount_mismatch'      => array_merge($goodAuth, ['order' => ['external_id' => 'gf-8-990', 'amount' => '1.00', 'currency' => 'USD']]),
+            'currency_mismatch'    => array_merge($goodAuth, ['order' => ['external_id' => 'gf-8-990', 'amount' => '50.00', 'currency' => 'EUR']]),
+            'external_id_mismatch' => array_merge($goodAuth, ['order' => ['external_id' => 'gf-8-999', 'amount' => '50.00', 'currency' => 'USD']]),
+        ];
+
+        foreach ($mismatchPayloads as $label => $authPayload) {
+            $this->seedReverseVerifyClient(['inv_r5a704_990' => $authPayload]);
+            $res = $this->addon->process_webhook_http_request('POST', $webhookBody, $headers, 1700000000);
+            self::assertSame(409, $res['status'], "Reverse-verification mismatch ({$label}) must fail closed with HTTP 409");
+            self::assertSame('Processing', GF_Paymos_Test_State::$entries[990]['payment_status']);
+        }
+
+        // Upstream 404 on GET /v1/invoices/{id} rejects with 409
+        $this->seedReverseVerifyClient([]);
+        $notFoundRes = $this->addon->process_webhook_http_request('POST', $webhookBody, $headers, 1700000000);
+        self::assertSame(409, $notFoundRes['status']);
+        self::assertSame('Processing', GF_Paymos_Test_State::$entries[990]['payment_status']);
+
+        // invoice.paid_late NEVER calls GET /v1/invoices/{id}
+        $getCalls = 0;
+        $this->addon->set_client_override(new Paymos_GF_Client(
+            'pk_test_audit',
+            'sk_test_audit_sec',
+            'prj_audit_1',
+            Paymos_GF_Catalog::API_BASE_URL,
+            15,
+            static function () use (&$getCalls): array {
+                $getCalls++;
+
+                return ['status' => 500, 'body' => '{"detail":"must not be called"}'];
+            },
+            static fn(): int => 1700000000,
+            false,
+            0
+        ));
+        $lateBody = json_encode([
+            'event_id'    => 'evt_r5a704_paid_late_990',
+            'event_type'  => 'invoice.paid_late',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => [
+                'invoice_id' => 'inv_r5a704_990',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'expired',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-8-990', 'amount' => '50.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $lateSig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $lateBody);
+        $lateRes = $this->addon->process_webhook_http_request('POST', $lateBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $lateSig,
+        ], 1700000000);
+        self::assertSame(200, $lateRes['status']);
+        self::assertSame(0, $getCalls, 'invoice.paid_late must NOT call GET /v1/invoices/{id}');
+        self::assertSame('Processing', GF_Paymos_Test_State::$entries[990]['payment_status']);
+
+        // Terminal 'Failed' and 'Cancelled' entries blocked from reopening on verified invoice.paid
+        $this->seedReverseVerifyClient(['inv_r5a704_990' => $goodAuth]);
+        foreach (['Failed', 'Cancelled'] as $idx => $termStatus) {
+            GF_Paymos_Test_State::$entries[990]['payment_status'] = $termStatus;
+            $bodyTerm = str_replace('evt_r5a704_rev_1', 'evt_r5a704_term_' . $idx, $webhookBody);
+            $sigTerm = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $bodyTerm);
+            $notesBefore = count(GF_Paymos_Test_State::$notes);
+            $actionsBefore = count(GF_Paymos_Test_State::$paymentActions);
+            $termRes = $this->addon->process_webhook_http_request('POST', $bodyTerm, [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => $sigTerm,
+            ], 1700000000);
+            self::assertSame(200, $termRes['status']);
+            self::assertSame($termStatus, GF_Paymos_Test_State::$entries[990]['payment_status']);
+            self::assertSame($actionsBefore, count(GF_Paymos_Test_State::$paymentActions));
+            self::assertSame($notesBefore + 1, count(GF_Paymos_Test_State::$notes));
+        }
+    }
+
+    /**
+     * [R9-A5-03] Non-invoice webhooks (withdrawal.*, payment_channel.*) must fail closed BEFORE
+     * do_action() and dedup commit when data.is_test is missing/non-bool/mismatched against the
+     * active api_key environment or when an explicit whsec_live_ or whsec_test_ secret conflicts.
+     */
+    public function testR9A503NonInvoiceWebhooksEnforceStrictIsTestAndExplicitSecretEnvParity(): void
+    {
+        $liveSecret = 'whsec_live_r9a503_primary';
+        $this->addon->update_plugin_settings([
+            'api_key'                   => 'pk_live_r9a503',
+            'api_secret'                => 'sk_live_r9a503_sec',
+            'project_id'                => 'prj_live_r9a503',
+            'webhook_secret'            => $liveSecret,
+            'webhook_tolerance_seconds' => 300,
+        ]);
+
+        // 1. Sandbox/missing/non-boolean is_test on withdrawal.* and payment_channel.* MUST fail closed 409,
+        //    never invoke do_action(), and release the dedup lease.
+        $nonInvoiceTypes = [
+            'withdrawal.completed'              => ['withdrawal_id' => 'wdr_r9_1', 'status' => 'completed'],
+            'payment_channel.deposit_confirmed' => ['channel_id' => 'ch_r9_1', 'status' => 'confirmed'],
+        ];
+        $badIsTestCases = [
+            'sandbox_in_live' => true,
+            'missing'         => '__omit__',
+            'null'            => null,
+            'string_false'    => 'false',
+            'int_zero'        => 0,
+            'int_one'         => 1,
+        ];
+
+        $caseIdx = 0;
+        foreach ($nonInvoiceTypes as $eventType => $baseData) {
+            foreach ($badIsTestCases as $label => $badIsTest) {
+                $caseIdx++;
+                GF_Paymos_Test_State::$dispatchedActions = [];
+                $eventId = "evt_r9a503_bad_{$caseIdx}";
+                $data = $baseData;
+                if ($badIsTest !== '__omit__') {
+                    $data['is_test'] = $badIsTest;
+                }
+                $body = json_encode([
+                    'event_id'    => $eventId,
+                    'event_type'  => $eventType,
+                    'version'     => 1,
+                    'occurred_at' => 1700000000,
+                    'data'        => $data,
+                ], JSON_THROW_ON_ERROR);
+                $sig = Paymos_GF_Webhook::buildSignatureHeader($liveSecret, 1700000000, $body);
+                $res = $this->addon->process_webhook_http_request('POST', $body, [
+                    'Content-Type'        => 'application/json',
+                    'X-Webhook-Signature' => $sig,
+                ], 1700000000);
+
+                self::assertSame(409, $res['status'], "Expected 409 for {$eventType} ({$label})");
+                self::assertCount(0, GF_Paymos_Test_State::$dispatchedActions, "do_action must NOT run for {$eventType} ({$label})");
+                self::assertArrayNotHasKey(
+                    Paymos_GF_Event_Dedup_Store::eventOptionKey($eventId),
+                    GF_Paymos_Test_State::$options,
+                    "Dedup lease must be released for {$eventType} ({$label})"
+                );
+            }
+        }
+
+        // 2. Matching Live non-invoice events (is_test: false) succeed 200, invoke do_action once, and commit dedup
+        foreach ($nonInvoiceTypes as $eventType => $baseData) {
+            GF_Paymos_Test_State::$dispatchedActions = [];
+            $eventId = 'evt_r9a503_live_ok_' . str_replace('.', '_', $eventType);
+            $body = json_encode([
+                'event_id'    => $eventId,
+                'event_type'  => $eventType,
+                'version'     => 1,
+                'occurred_at' => 1700000000,
+                'data'        => array_merge($baseData, ['is_test' => false]),
+            ], JSON_THROW_ON_ERROR);
+            $sig = Paymos_GF_Webhook::buildSignatureHeader($liveSecret, 1700000000, $body);
+            $headers = ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig];
+
+            $okRes = $this->addon->process_webhook_http_request('POST', $body, $headers, 1700000000);
+            self::assertSame(200, $okRes['status'], "Matching live {$eventType} must return 200");
+            self::assertCount(1, GF_Paymos_Test_State::$dispatchedActions, "Matching live {$eventType} must invoke do_action once");
+            self::assertSame('gravityforms_paymos_webhook_event', GF_Paymos_Test_State::$dispatchedActions[0]['hook']);
+            self::assertNull(GF_Paymos_Test_State::$dispatchedActions[0]['args'][1]);
+
+            $dupRes = $this->addon->process_webhook_http_request('POST', $body, $headers, 1700000000);
+            self::assertSame(200, $dupRes['status']);
+            self::assertTrue(json_decode($dupRes['body'], true, 16, JSON_THROW_ON_ERROR)['duplicate']);
+            self::assertCount(1, GF_Paymos_Test_State::$dispatchedActions, "Duplicate {$eventType} must not re-invoke do_action");
+        }
+
+        // 3. Opposite direction: Sandbox active key rejects Live non-invoice webhook (is_test: false) and accepts is_test: true
+        $testSecret = 'whsec_test_r9a503_primary';
+        $this->addon->update_plugin_settings([
+            'api_key'                   => 'pk_test_r9a503',
+            'api_secret'                => 'sk_test_r9a503_sec',
+            'project_id'                => 'prj_test_r9a503',
+            'webhook_secret'            => $testSecret,
+            'webhook_tolerance_seconds' => 300,
+        ]);
+
+        GF_Paymos_Test_State::$dispatchedActions = [];
+        $liveInSandboxBody = json_encode([
+            'event_id'    => 'evt_r9a503_live_in_sbx',
+            'event_type'  => 'withdrawal.completed',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => ['withdrawal_id' => 'wdr_live_in_sbx', 'is_test' => false],
+        ], JSON_THROW_ON_ERROR);
+        $liveInSbxSig = Paymos_GF_Webhook::buildSignatureHeader($testSecret, 1700000000, $liveInSandboxBody);
+        $liveInSbxRes = $this->addon->process_webhook_http_request('POST', $liveInSandboxBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $liveInSbxSig,
+        ], 1700000000);
+        self::assertSame(409, $liveInSbxRes['status']);
+        self::assertCount(0, GF_Paymos_Test_State::$dispatchedActions);
+        self::assertArrayNotHasKey(Paymos_GF_Event_Dedup_Store::eventOptionKey('evt_r9a503_live_in_sbx'), GF_Paymos_Test_State::$options);
+
+        $sbxOkBody = json_encode([
+            'event_id'    => 'evt_r9a503_sbx_ok',
+            'event_type'  => 'withdrawal.completed',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => ['withdrawal_id' => 'wdr_sbx_ok', 'is_test' => true],
+        ], JSON_THROW_ON_ERROR);
+        $sbxOkSig = Paymos_GF_Webhook::buildSignatureHeader($testSecret, 1700000000, $sbxOkBody);
+        $sbxOkRes = $this->addon->process_webhook_http_request('POST', $sbxOkBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $sbxOkSig,
+        ], 1700000000);
+        self::assertSame(200, $sbxOkRes['status']);
+        self::assertCount(1, GF_Paymos_Test_State::$dispatchedActions);
+
+        // 4. Legacy misconfigured DB option (pk_live_* paired with whsec_test_*) fails closed 409 even if is_test is false
+        GF_Paymos_Test_State::$dispatchedActions = [];
+        update_option('gravityformsaddon_gravityforms-paymos_settings', [
+            'api_key'                   => 'pk_live_r9a503',
+            'api_secret'                => 'sk_live_r9a503_sec',
+            'project_id'                => 'prj_live_r9a503',
+            'webhook_secret'            => 'whsec_test_legacy_conflict',
+            'webhook_tolerance_seconds' => 300,
+        ], false);
+        $legacyConflictBody = json_encode([
+            'event_id'    => 'evt_r9a503_legacy_secret_conflict',
+            'event_type'  => 'withdrawal.completed',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => ['withdrawal_id' => 'wdr_conflict', 'is_test' => false],
+        ], JSON_THROW_ON_ERROR);
+        $legacySig = Paymos_GF_Webhook::buildSignatureHeader('whsec_test_legacy_conflict', 1700000000, $legacyConflictBody);
+        $legacyRes = $this->addon->process_webhook_http_request('POST', $legacyConflictBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $legacySig,
+        ], 1700000000);
+        self::assertSame(409, $legacyRes['status']);
+        self::assertCount(0, GF_Paymos_Test_State::$dispatchedActions);
+        self::assertArrayNotHasKey(
+            Paymos_GF_Event_Dedup_Store::eventOptionKey('evt_r9a503_legacy_secret_conflict'),
+            GF_Paymos_Test_State::$options
+        );
+    }
+
+    /**
+     * [R10-A3-01] Trashed and spammed Gravity Forms entries must NEVER be marked Paid
+     * or trigger complete_payment() / post-payment feeds on invoice.paid or invoice.paid_over;
+     * instead write ONE idempotent manual-review note (keyed in entry meta) and ignore
+     * fail_payment() and progress events.
+     */
+    public function testR10A301TrashedAndSpammedEntriesGuardedWithIdempotentReviewNote(): void
+    {
+        $this->seedDefaultSettings();
+
+        $cases = [
+            'trash'       => ['entry_id' => 1101, 'status' => 'trash', 'invoice_id' => 'inv_r10_trash_1101'],
+            'spam'        => ['entry_id' => 1102, 'status' => 'spam', 'invoice_id' => 'inv_r10_spam_1102'],
+            'trash_mixed' => ['entry_id' => 1103, 'status' => ' TRASH ', 'invoice_id' => 'inv_r10_trash_1103'],
+        ];
+
+        foreach ($cases as $label => $cfg) {
+            $entryId = $cfg['entry_id'];
+            $invoiceId = $cfg['invoice_id'];
+            $extOrderId = "gf-10-{$entryId}";
+
+            $this->seedBoundEntry($entryId, 10, $invoiceId, '45.00', 'USD', '1');
+            GF_Paymos_Test_State::$entries[$entryId]['status'] = $cfg['status'];
+            GF_Paymos_Test_State::$notes = [];
+            GF_Paymos_Test_State::$paymentActions = [];
+
+            $this->seedReverseVerifyClient([
+                $invoiceId => [
+                    'invoice_id' => $invoiceId,
+                    'project_id' => 'prj_audit_1',
+                    'status'     => 'paid',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                ],
+            ]);
+
+            // 1. First invoice.paid writes ONE manual-review note, never calls complete_payment(), stays Processing
+            $paidBody1 = json_encode([
+                'event_id'    => "evt_r10_paid_1_{$entryId}",
+                'event_type'  => 'invoice.paid',
+                'version'     => 1,
+                'occurred_at' => 1700000000,
+                'data'        => [
+                    'invoice_id' => $invoiceId,
+                    'project_id' => 'prj_audit_1',
+                    'status'     => 'paid',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                ],
+            ], JSON_THROW_ON_ERROR);
+            $sig1 = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $paidBody1);
+            $res1 = $this->addon->process_webhook_http_request('POST', $paidBody1, [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => $sig1,
+            ], 1700000000);
+
+            self::assertSame(200, $res1['status'], "{$label}: first invoice.paid must return 200");
+            self::assertSame('Processing', GF_Paymos_Test_State::$entries[$entryId]['payment_status'], "{$label}: must remain unpaid");
+            self::assertCount(0, GF_Paymos_Test_State::$paymentActions, "{$label}: complete_payment must NOT be invoked");
+            self::assertCount(1, GF_Paymos_Test_State::$notes, "{$label}: exactly one manual-review note must be written");
+            self::assertStringContainsString('manual review', strtolower(GF_Paymos_Test_State::$notes[0]['note']));
+            self::assertSame($invoiceId, gform_get_meta($entryId, GF_Paymos_AddOn::META_TERMINAL_ENTRY_REVIEW_NOTED));
+
+            // 2. Distinct event_id for invoice.paid_over must be strictly idempotent (NO second note, NO complete_payment)
+            $this->seedReverseVerifyClient([
+                $invoiceId => [
+                    'invoice_id' => $invoiceId,
+                    'project_id' => 'prj_audit_1',
+                    'status'     => 'paid_over',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                ],
+            ]);
+            $paidOverBody = json_encode([
+                'event_id'    => "evt_r10_paid_over_2_{$entryId}",
+                'event_type'  => 'invoice.paid_over',
+                'version'     => 1,
+                'occurred_at' => 1700000000,
+                'data'        => [
+                    'invoice_id' => $invoiceId,
+                    'project_id' => 'prj_audit_1',
+                    'status'     => 'paid_over',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                ],
+            ], JSON_THROW_ON_ERROR);
+            $sig2 = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $paidOverBody);
+            $res2 = $this->addon->process_webhook_http_request('POST', $paidOverBody, [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => $sig2,
+            ], 1700000000);
+
+            self::assertSame(200, $res2['status'], "{$label}: invoice.paid_over must return 200");
+            self::assertSame('Processing', GF_Paymos_Test_State::$entries[$entryId]['payment_status']);
+            self::assertCount(0, GF_Paymos_Test_State::$paymentActions, "{$label}: complete_payment must still NOT be invoked");
+            self::assertCount(1, GF_Paymos_Test_State::$notes, "{$label}: manual-review note must be idempotent (still 1)");
+
+            // 3. Failure events (invoice.expired, invoice.cancelled, invoice.underpaid) ignore fail_payment()
+            foreach (['invoice.expired' => 'expired', 'invoice.cancelled' => 'cancelled', 'invoice.underpaid' => 'underpaid'] as $failEvt => $failStatus) {
+                $this->seedReverseVerifyClient([
+                    $invoiceId => [
+                        'invoice_id' => $invoiceId,
+                        'project_id' => 'prj_audit_1',
+                        'status'     => $failStatus,
+                        'is_test'    => true,
+                        'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                    ],
+                ]);
+                $failBody = json_encode([
+                    'event_id'    => "evt_r10_{$failStatus}_{$entryId}",
+                    'event_type'  => $failEvt,
+                    'version'     => 1,
+                    'occurred_at' => 1700000000,
+                    'data'        => [
+                        'invoice_id' => $invoiceId,
+                        'project_id' => 'prj_audit_1',
+                        'status'     => $failStatus,
+                        'is_test'    => true,
+                        'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                    ],
+                ], JSON_THROW_ON_ERROR);
+                $failSig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $failBody);
+                $failRes = $this->addon->process_webhook_http_request('POST', $failBody, [
+                    'Content-Type'        => 'application/json',
+                    'X-Webhook-Signature' => $failSig,
+                ], 1700000000);
+                self::assertSame(200, $failRes['status']);
+                self::assertSame('Processing', GF_Paymos_Test_State::$entries[$entryId]['payment_status']);
+                self::assertCount(0, GF_Paymos_Test_State::$paymentActions, "{$label}: fail_payment must NOT run for {$failEvt}");
+                self::assertCount(1, GF_Paymos_Test_State::$notes, "{$label}: {$failEvt} must not append notes");
+            }
+
+            // 4. Progress & paid_late events are ignored with zero additional notes
+            foreach ([
+                'invoice.awaiting_payment'  => 'awaiting_payment',
+                'invoice.confirming'        => 'confirming',
+                'invoice.underpaid_waiting' => 'underpaid_waiting',
+                'invoice.paid_late'         => 'expired',
+            ] as $progEvt => $progStatus) {
+                $progBody = json_encode([
+                    'event_id'    => "evt_r10_prog_{$progStatus}_{$entryId}",
+                    'event_type'  => $progEvt,
+                    'version'     => 1,
+                    'occurred_at' => 1700000000,
+                    'data'        => [
+                        'invoice_id' => $invoiceId,
+                        'project_id' => 'prj_audit_1',
+                        'status'     => $progStatus,
+                        'is_test'    => true,
+                        'order'      => ['external_id' => $extOrderId, 'amount' => '45.00', 'currency' => 'USD'],
+                    ],
+                ], JSON_THROW_ON_ERROR);
+                $progSig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $progBody);
+                $progRes = $this->addon->process_webhook_http_request('POST', $progBody, [
+                    'Content-Type'        => 'application/json',
+                    'X-Webhook-Signature' => $progSig,
+                ], 1700000000);
+                self::assertSame(200, $progRes['status']);
+                self::assertSame('Processing', GF_Paymos_Test_State::$entries[$entryId]['payment_status']);
+                self::assertCount(1, GF_Paymos_Test_State::$notes, "{$label}: {$progEvt} must not append notes");
+            }
+        }
+
+        // 5. Sanity check: active entry still completes payment normally
+        $this->seedBoundEntry(1104, 10, 'inv_r10_active_1104', '45.00', 'USD', '1');
+        GF_Paymos_Test_State::$entries[1104]['status'] = 'active';
+        GF_Paymos_Test_State::$paymentActions = [];
+        $this->seedReverseVerifyClient([
+            'inv_r10_active_1104' => [
+                'invoice_id' => 'inv_r10_active_1104',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-10-1104', 'amount' => '45.00', 'currency' => 'USD'],
+            ],
+        ]);
+        $activeBody = json_encode([
+            'event_id'    => 'evt_r10_active_paid_1104',
+            'event_type'  => 'invoice.paid',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => [
+                'invoice_id' => 'inv_r10_active_1104',
+                'project_id' => 'prj_audit_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-10-1104', 'amount' => '45.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $activeSig = Paymos_GF_Webhook::buildSignatureHeader('whsec_audit_primary', 1700000000, $activeBody);
+        $activeRes = $this->addon->process_webhook_http_request('POST', $activeBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $activeSig,
+        ], 1700000000);
+        self::assertSame(200, $activeRes['status']);
+        self::assertSame('Paid', GF_Paymos_Test_State::$entries[1104]['payment_status']);
+        self::assertCount(1, GF_Paymos_Test_State::$paymentActions);
     }
 }

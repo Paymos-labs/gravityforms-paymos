@@ -164,13 +164,40 @@ final class GravityFormsAddonFlowTest extends TestCase
         ]);
 
         $capturedPayload = null;
+        $getInvoiceQueues = [
+            'inv_gf_42'      => [
+                ['invoice_id' => 'inv_gf_42', 'project_id' => 'prj_gf_1', 'status' => 'paid', 'is_test' => true, 'order' => ['external_id' => 'gf-7-42', 'amount' => '49.50', 'currency' => 'USD']],
+            ],
+            'inv_gf_43'      => [
+                ['invoice_id' => 'inv_gf_43', 'project_id' => 'prj_gf_1', 'status' => 'expired', 'is_test' => true, 'order' => ['external_id' => 'gf-7-43', 'amount' => '15.00', 'currency' => 'USD']],
+            ],
+            'inv_gf_term_44' => [
+                ['invoice_id' => 'inv_gf_term_44', 'project_id' => 'prj_gf_1', 'status' => 'paid', 'is_test' => true, 'order' => ['external_id' => 'gf-7-44', 'amount' => '30.00', 'currency' => 'USD']],
+                ['invoice_id' => 'inv_gf_term_44', 'project_id' => 'prj_gf_1', 'status' => 'expired', 'is_test' => true, 'order' => ['external_id' => 'gf-7-44', 'amount' => '30.00', 'currency' => 'USD']],
+            ],
+            'inv_gf_term_45' => [
+                ['invoice_id' => 'inv_gf_term_45', 'project_id' => 'prj_gf_1', 'status' => 'paid', 'is_test' => true, 'order' => ['external_id' => 'gf-7-45', 'amount' => '30.00', 'currency' => 'USD']],
+                ['invoice_id' => 'inv_gf_term_45', 'project_id' => 'prj_gf_1', 'status' => 'expired', 'is_test' => true, 'order' => ['external_id' => 'gf-7-45', 'amount' => '30.00', 'currency' => 'USD']],
+            ],
+        ];
         $client = new Paymos_GF_Client(
             'pk_test_gf',
             'sk_test_gf_secret',
             'prj_gf_1',
             Paymos_GF_Catalog::API_BASE_URL,
             15,
-            static function (string $method, string $url, array $headers, string $body) use (&$capturedPayload): array {
+            static function (string $method, string $url, array $headers, string $body) use (&$capturedPayload, &$getInvoiceQueues): array {
+                if ($method === 'GET' && preg_match('#/v1/invoices/([^/?]+)\z#', $url, $m) === 1) {
+                    $invId = $m[1];
+                    if (isset($getInvoiceQueues[$invId]) && $getInvoiceQueues[$invId] !== []) {
+                        $next = array_shift($getInvoiceQueues[$invId]);
+
+                        return ['status' => 200, 'body' => json_encode($next, JSON_THROW_ON_ERROR)];
+                    }
+
+                    return ['status' => 404, 'body' => '{"detail":"not found"}'];
+                }
+
                 $capturedPayload = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
 
                 return [
@@ -309,6 +336,58 @@ final class GravityFormsAddonFlowTest extends TestCase
         ], 1700000000);
         self::assertSame(200, $expRes['status']);
         self::assertSame('Failed', GF_Paymos_Test_State::$entries[43]['payment_status']);
+
+        // 5. D8-06: Terminal statuses Refunded and Voided are protected from complete_payment, fail_payment, and pending notes
+        foreach (['Refunded', 'Voided'] as $idx => $terminalStatus) {
+            $entryId = 44 + $idx;
+            $invId = 'inv_gf_term_' . $entryId;
+            GF_Paymos_Test_State::$entries[$entryId] = [
+                'id'             => $entryId,
+                'form_id'        => 7,
+                'currency'       => 'USD',
+                'payment_status' => $terminalStatus,
+                'payment_amount' => 30.00,
+            ];
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_INVOICE_ID, $invId);
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_EXTERNAL_ORDER_ID, "gf-7-{$entryId}");
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_PROJECT_ID, 'prj_gf_1');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_AMOUNT, '30.00');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_CURRENCY, 'USD');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_IS_TEST, '1');
+
+            $actionsBefore = count(GF_Paymos_Test_State::$paymentActions);
+            $notesBefore = count(GF_Paymos_Test_State::$notes);
+
+            foreach ([
+                ['evt_term_paid_' . $entryId, 'invoice.paid', 'paid'],
+                ['evt_term_exp_' . $entryId, 'invoice.expired', 'expired'],
+                ['evt_term_conf_' . $entryId, 'invoice.confirming', 'confirming'],
+            ] as [$evId, $evType, $evStatus]) {
+                $evBody = json_encode([
+                    'event_id'    => $evId,
+                    'event_type'  => $evType,
+                    'version'     => 1,
+                    'occurred_at' => 1700000000,
+                    'data'        => [
+                        'invoice_id' => $invId,
+                        'project_id' => 'prj_gf_1',
+                        'status'     => $evStatus,
+                        'is_test'    => true,
+                        'order'      => ['external_id' => "gf-7-{$entryId}", 'amount' => '30.00', 'currency' => 'USD'],
+                    ],
+                ], JSON_THROW_ON_ERROR);
+                $evSig = Paymos_GF_Webhook::buildSignatureHeader($whPrimary, 1700000000, $evBody);
+                $evRes = $this->addon->process_webhook_http_request('POST', $evBody, [
+                    'Content-Type'        => 'application/json',
+                    'X-Webhook-Signature' => $evSig,
+                ], 1700000000);
+                self::assertSame(200, $evRes['status']);
+            }
+
+            self::assertSame($terminalStatus, GF_Paymos_Test_State::$entries[$entryId]['payment_status']);
+            self::assertSame($actionsBefore, count(GF_Paymos_Test_State::$paymentActions), "No payment transition allowed on {$terminalStatus}");
+            self::assertSame($notesBefore, count(GF_Paymos_Test_State::$notes), "No pending note allowed on {$terminalStatus}");
+        }
     }
 
     public function testFailClosedEntryInvoiceMismatchRejection(): void
@@ -456,6 +535,26 @@ final class GravityFormsAddonFlowTest extends TestCase
         self::assertSame('no-store', $unconfiguredRes['headers']['Cache-Control']);
 
         // Internal exception during complete_payment MUST NOT leak exception message & MUST release dedup lock
+        $this->addon->set_client_override(new Paymos_GF_Client(
+            'pk_test_gf',
+            'sk_test_gf_secret',
+            'prj_gf_1',
+            Paymos_GF_Catalog::API_BASE_URL,
+            15,
+            static fn(string $method, string $url): array => [
+                'status' => 200,
+                'body'   => json_encode([
+                    'invoice_id' => 'inv_err_77',
+                    'project_id' => 'prj_gf_1',
+                    'status'     => 'paid',
+                    'is_test'    => true,
+                    'order'      => ['external_id' => 'gf-2-77', 'amount' => '20.00', 'currency' => 'USD'],
+                ], JSON_THROW_ON_ERROR),
+            ],
+            static fn(): int => 1700000000,
+            false,
+            0
+        ));
         GF_Paymos_Test_State::$entries[77] = [
             'id'             => 77,
             'form_id'        => 2,
@@ -517,5 +616,308 @@ final class GravityFormsAddonFlowTest extends TestCase
         self::assertSame(405, $emitted['status']);
         self::assertSame('POST', $emitted['headers']['Allow']);
         self::assertSame('application/problem+json; charset=utf-8', $emitted['headers']['Content-Type']);
+    }
+
+    public function testFailedAndCancelledEntriesCannotReopenOnPaidWebhookAndReverseVerifyTransient503FailsClosed(): void
+    {
+        $whSecret = 'whsec_gf_r5a704_secret';
+        $this->addon->update_plugin_settings([
+            'api_key'                   => 'pk_test_gf',
+            'api_secret'                => 'sk_test_gf_secret',
+            'project_id'                => 'prj_gf_1',
+            'webhook_secret'            => $whSecret,
+            'webhook_tolerance_seconds' => 300,
+        ]);
+
+        // 1. Both 'Failed' and 'Cancelled' terminal entries MUST NOT reopen on invoice.paid / invoice.paid_over;
+        //    instead they preserve status and record an admin manual-review note.
+        $cases = [
+            [140, 'Failed', 'inv_gf_term_fail_140', 'invoice.paid', 'paid'],
+            [141, 'Cancelled', 'inv_gf_term_canc_141', 'invoice.paid_over', 'paid_over'],
+        ];
+
+        $invoiceMap = [
+            'inv_gf_term_fail_140' => ['invoice_id' => 'inv_gf_term_fail_140', 'project_id' => 'prj_gf_1', 'status' => 'paid', 'is_test' => true, 'order' => ['external_id' => 'gf-7-140', 'amount' => '35.00', 'currency' => 'USD']],
+            'inv_gf_term_canc_141' => ['invoice_id' => 'inv_gf_term_canc_141', 'project_id' => 'prj_gf_1', 'status' => 'paid_over', 'is_test' => true, 'order' => ['external_id' => 'gf-7-141', 'amount' => '35.00', 'currency' => 'USD']],
+        ];
+        $this->addon->set_client_override(new Paymos_GF_Client(
+            'pk_test_gf',
+            'sk_test_gf_secret',
+            'prj_gf_1',
+            Paymos_GF_Catalog::API_BASE_URL,
+            15,
+            static function (string $method, string $url) use ($invoiceMap): array {
+                foreach ($invoiceMap as $invId => $payload) {
+                    if ($method === 'GET' && str_ends_with($url, '/v1/invoices/' . $invId)) {
+                        return ['status' => 200, 'body' => json_encode($payload, JSON_THROW_ON_ERROR)];
+                    }
+                }
+
+                return ['status' => 404, 'body' => '{"detail":"not found"}'];
+            },
+            static fn(): int => 1700000000,
+            false,
+            0
+        ));
+
+        foreach ($cases as [$entryId, $initialStatus, $invId, $eventType, $wireStatus]) {
+            GF_Paymos_Test_State::$entries[$entryId] = [
+                'id'             => $entryId,
+                'form_id'        => 7,
+                'currency'       => 'USD',
+                'payment_status' => $initialStatus,
+                'payment_amount' => 35.00,
+            ];
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_INVOICE_ID, $invId);
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_EXTERNAL_ORDER_ID, "gf-7-{$entryId}");
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_PROJECT_ID, 'prj_gf_1');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_AMOUNT, '35.00');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_CURRENCY, 'USD');
+            gform_update_meta($entryId, GF_Paymos_AddOn::META_IS_TEST, '1');
+
+            $actionsBefore = count(GF_Paymos_Test_State::$paymentActions);
+            $notesBefore = count(GF_Paymos_Test_State::$notes);
+
+            $body = json_encode([
+                'event_id'    => 'evt_r5a704_' . $entryId,
+                'event_type'  => $eventType,
+                'version'     => 1,
+                'occurred_at' => 1700000000,
+                'data'        => [
+                    'invoice_id' => $invId,
+                    'project_id' => 'prj_gf_1',
+                    'status'     => $wireStatus,
+                    'is_test'    => true,
+                    'order'      => ['external_id' => "gf-7-{$entryId}", 'amount' => '35.00', 'currency' => 'USD'],
+                ],
+            ], JSON_THROW_ON_ERROR);
+            $sig = Paymos_GF_Webhook::buildSignatureHeader($whSecret, 1700000000, $body);
+            $res = $this->addon->process_webhook_http_request('POST', $body, [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => $sig,
+            ], 1700000000);
+
+            self::assertSame(200, $res['status']);
+            self::assertSame($initialStatus, GF_Paymos_Test_State::$entries[$entryId]['payment_status'], "Terminal {$initialStatus} entry must never reopen to Paid");
+            self::assertSame($actionsBefore, count(GF_Paymos_Test_State::$paymentActions), "complete_payment() must not run for {$initialStatus} entry");
+            self::assertSame($notesBefore + 1, count(GF_Paymos_Test_State::$notes), "Admin review note must be added for {$initialStatus} entry");
+            $lastNote = end(GF_Paymos_Test_State::$notes);
+            self::assertStringContainsString('manual review required', (string) ($lastNote['note'] ?? ''));
+        }
+
+        // 2. Transient 503 during reverse-verification fails closed 503, releases dedup, and retry succeeds
+        GF_Paymos_Test_State::$entries[142] = [
+            'id'             => 142,
+            'form_id'        => 7,
+            'currency'       => 'USD',
+            'payment_status' => 'Processing',
+            'payment_amount' => 40.00,
+        ];
+        gform_update_meta(142, GF_Paymos_AddOn::META_INVOICE_ID, 'inv_gf_flaky_142');
+        gform_update_meta(142, GF_Paymos_AddOn::META_EXTERNAL_ORDER_ID, 'gf-7-142');
+        gform_update_meta(142, GF_Paymos_AddOn::META_PROJECT_ID, 'prj_gf_1');
+        gform_update_meta(142, GF_Paymos_AddOn::META_AMOUNT, '40.00');
+        gform_update_meta(142, GF_Paymos_AddOn::META_CURRENCY, 'USD');
+        gform_update_meta(142, GF_Paymos_AddOn::META_IS_TEST, '1');
+
+        $attempts = 0;
+        $this->addon->set_client_override(new Paymos_GF_Client(
+            'pk_test_gf',
+            'sk_test_gf_secret',
+            'prj_gf_1',
+            Paymos_GF_Catalog::API_BASE_URL,
+            15,
+            static function () use (&$attempts): array {
+                $attempts++;
+                if ($attempts === 1) {
+                    return ['status' => 503, 'body' => '{"detail":"upstream temporarily unavailable"}'];
+                }
+
+                return [
+                    'status' => 200,
+                    'body'   => json_encode([
+                        'invoice_id' => 'inv_gf_flaky_142',
+                        'project_id' => 'prj_gf_1',
+                        'status'     => 'paid',
+                        'is_test'    => true,
+                        'order'      => ['external_id' => 'gf-7-142', 'amount' => '40.00', 'currency' => 'USD'],
+                    ], JSON_THROW_ON_ERROR),
+                ];
+            },
+            static fn(): int => 1700000000,
+            false,
+            0
+        ));
+
+        $flakyBody = json_encode([
+            'event_id'    => 'evt_r5a704_flaky_142',
+            'event_type'  => 'invoice.paid',
+            'version'     => 1,
+            'occurred_at' => 1700000000,
+            'data'        => [
+                'invoice_id' => 'inv_gf_flaky_142',
+                'project_id' => 'prj_gf_1',
+                'status'     => 'paid',
+                'is_test'    => true,
+                'order'      => ['external_id' => 'gf-7-142', 'amount' => '40.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $flakySig = Paymos_GF_Webhook::buildSignatureHeader($whSecret, 1700000000, $flakyBody);
+
+        $firstTry = $this->addon->process_webhook_http_request('POST', $flakyBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $flakySig,
+        ], 1700000000);
+        self::assertSame(503, $firstTry['status'], 'Transient reverse-verify 503 must fail closed with HTTP 503');
+        self::assertSame('Processing', GF_Paymos_Test_State::$entries[142]['payment_status']);
+
+        $secondTry = $this->addon->process_webhook_http_request('POST', $flakyBody, [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => $flakySig,
+        ], 1700000000);
+        self::assertSame(200, $secondTry['status'], 'Retry after transient reverse-verify 503 must succeed');
+        self::assertSame('Paid', GF_Paymos_Test_State::$entries[142]['payment_status']);
+        self::assertSame(2, $attempts);
+    }
+
+    public function testR9A503WebhookSecretPrefixEnvParityValidationInPluginSettings(): void
+    {
+        // 1. Matching explicit prefixes pass (live+whsec_live_*, test+whsec_test_*)
+        $liveOk = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                 => 'pk_live_merchant1',
+            'api_secret'              => 'sk_live_secret1',
+            'project_id'              => 'prj_live_1',
+            'webhook_secret'          => 'whsec_live_primary1',
+            'previous_webhook_secret' => 'whsec_live_prev0',
+        ]);
+        self::assertTrue($liveOk['valid']);
+
+        $testOk = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                 => 'pk_test_merchant1',
+            'api_secret'              => 'sk_test_secret1',
+            'project_id'              => 'prj_test_1',
+            'webhook_secret'          => 'whsec_test_primary1',
+            'previous_webhook_secret' => 'whsec_test_prev0',
+        ]);
+        self::assertTrue($testOk['valid']);
+
+        // 2. Generic unprefixed whsec_* remains accepted in BOTH live and sandbox modes for backward compatibility
+        foreach ([['pk_live_gen', 'sk_live_gen'], ['pk_test_gen', 'sk_test_gen']] as [$k, $s]) {
+            $genericOk = $this->addon->prepare_and_validate_plugin_settings([
+                'api_key'                 => $k,
+                'api_secret'              => $s,
+                'project_id'              => 'prj_gen_1',
+                'webhook_secret'          => 'whsec_generic_secret_123',
+                'previous_webhook_secret' => 'whsec_generic_old_456',
+            ]);
+            self::assertTrue($genericOk['valid'], "Generic whsec_* must stay accepted with {$k}");
+        }
+
+        // 3. Conflicting explicit prefixes are rejected on BOTH primary and previous webhook secrets
+        $liveWithTestPrimary = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'        => 'pk_live_merchant1',
+            'api_secret'     => 'sk_live_secret1',
+            'project_id'     => 'prj_live_1',
+            'webhook_secret' => 'whsec_test_wrong_env',
+        ]);
+        self::assertFalse($liveWithTestPrimary['valid']);
+        self::assertArrayHasKey('webhook_secret', $liveWithTestPrimary['errors']);
+
+        $testWithLivePrimary = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'        => 'pk_test_merchant1',
+            'api_secret'     => 'sk_test_secret1',
+            'project_id'     => 'prj_test_1',
+            'webhook_secret' => 'whsec_live_wrong_env',
+        ]);
+        self::assertFalse($testWithLivePrimary['valid']);
+        self::assertArrayHasKey('webhook_secret', $testWithLivePrimary['errors']);
+
+        $liveWithTestPrev = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                 => 'pk_live_merchant1',
+            'api_secret'              => 'sk_live_secret1',
+            'project_id'              => 'prj_live_1',
+            'webhook_secret'          => 'whsec_live_primary1',
+            'previous_webhook_secret' => 'whsec_test_prev_wrong',
+        ]);
+        self::assertFalse($liveWithTestPrev['valid']);
+        self::assertArrayHasKey('previous_webhook_secret', $liveWithTestPrev['errors']);
+
+        $testWithLivePrev = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                 => 'pk_test_merchant1',
+            'api_secret'              => 'sk_test_secret1',
+            'project_id'              => 'prj_test_1',
+            'webhook_secret'          => 'whsec_test_primary1',
+            'previous_webhook_secret' => 'whsec_live_prev_wrong',
+        ]);
+        self::assertFalse($testWithLivePrev['valid']);
+        self::assertArrayHasKey('previous_webhook_secret', $testWithLivePrev['errors']);
+
+        // 4. Switching pk_test_* -> pk_live_* while retaining stored whsec_test_* fails until replaced/cleared
+        $this->addon->update_plugin_settings($testOk['settings']);
+        $switchStale = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                 => 'pk_live_merchant1',
+            'api_secret'              => 'sk_live_secret1',
+            'project_id'              => 'prj_live_1',
+            'webhook_secret'          => '',
+            'previous_webhook_secret' => '',
+        ], $testOk['settings']);
+        self::assertFalse($switchStale['valid']);
+        self::assertArrayHasKey('webhook_secret', $switchStale['errors']);
+        self::assertArrayHasKey('previous_webhook_secret', $switchStale['errors']);
+
+        $switchClean = $this->addon->prepare_and_validate_plugin_settings([
+            'api_key'                       => 'pk_live_merchant1',
+            'api_secret'                    => 'sk_live_secret1',
+            'project_id'                    => 'prj_live_1',
+            'webhook_secret'                => 'whsec_live_fresh',
+            'previous_webhook_secret'       => '',
+            'clear_previous_webhook_secret' => '1',
+        ], $testOk['settings']);
+        self::assertTrue($switchClean['valid']);
+        self::assertSame('', $switchClean['settings']['previous_webhook_secret']);
+
+        // 5. Individual GF field validators enforce explicit whsec_live_*/whsec_test_* parity
+        $this->addon->clear_recorded_field_errors();
+        $this->addon->set_posted_settings([
+            'api_key'                 => 'pk_live_merchant1',
+            'api_secret'              => 'sk_live_secret1',
+            'webhook_secret'          => '',
+            'previous_webhook_secret' => '',
+        ]);
+        $this->addon->validate_api_key_setting(['name' => 'api_key'], 'pk_live_merchant1');
+        $this->addon->validate_webhook_secret_setting(['name' => 'webhook_secret'], '');
+        $this->addon->validate_previous_webhook_secret_setting(['name' => 'previous_webhook_secret'], '');
+        $fieldErrs = $this->addon->get_recorded_field_errors();
+        self::assertArrayHasKey('api_key', $fieldErrs);
+        self::assertArrayHasKey('webhook_secret', $fieldErrs);
+        self::assertArrayHasKey('previous_webhook_secret', $fieldErrs);
+
+        // Clearing previous_webhook_secret + supplying whsec_live_* clears all field errors
+        $this->addon->clear_recorded_field_errors();
+        $this->addon->set_posted_settings([
+            'api_key'                       => 'pk_live_merchant1',
+            'api_secret'                    => 'sk_live_secret1',
+            'webhook_secret'                => 'whsec_live_fresh',
+            'previous_webhook_secret'       => '',
+            'clear_previous_webhook_secret' => '1',
+        ]);
+        $this->addon->validate_api_key_setting(['name' => 'api_key'], 'pk_live_merchant1');
+        $this->addon->validate_webhook_secret_setting(['name' => 'webhook_secret'], 'whsec_live_fresh');
+        $this->addon->validate_previous_webhook_secret_setting(['name' => 'previous_webhook_secret'], '');
+        self::assertSame([], $this->addon->get_recorded_field_errors());
+
+        // Generic unprefixed whsec_* passes field validators under both pk_live_* and pk_test_*
+        $this->addon->clear_recorded_field_errors();
+        $this->addon->set_posted_settings([
+            'api_key'                       => 'pk_live_merchant1',
+            'api_secret'                    => 'sk_live_secret1',
+            'webhook_secret'                => 'whsec_generic_compat',
+            'previous_webhook_secret'       => 'whsec_generic_prev',
+            'clear_previous_webhook_secret' => '',
+        ]);
+        $this->addon->validate_api_key_setting(['name' => 'api_key'], 'pk_live_merchant1');
+        $this->addon->validate_webhook_secret_setting(['name' => 'webhook_secret'], 'whsec_generic_compat');
+        $this->addon->validate_previous_webhook_secret_setting(['name' => 'previous_webhook_secret'], 'whsec_generic_prev');
+        self::assertSame([], $this->addon->get_recorded_field_errors());
     }
 }

@@ -17,9 +17,10 @@ if (!defined('ABSPATH') && !defined('GRAVITYFORMS_PAYMOS_STANDALONE')) {
 }
 
 /**
- * Atomic per-event deduplication store backed by WordPress add_option() uniqueness
- * (MySQL UNIQUE index on wp_options.option_name) with atomic TTL expiration reclaim
- * and bounded cleanup.
+ * Atomic, commit-aware per-event deduplication store backed by WordPress add_option() uniqueness
+ * (MySQL UNIQUE index on wp_options.option_name) with short-lived `in_progress` leases,
+ * owner-fenced `commit()` (7-day TTL) / `release()`, atomic TTL expiration reclaim, and
+ * bounded cleanup.
  */
 final class Paymos_GF_Event_Dedup_Store
 {
@@ -27,8 +28,12 @@ final class Paymos_GF_Event_Dedup_Store
     public const INDEX_OPTION_NAME = 'gf_paymos_evt_index';
     public const MAX_ENTRIES = 2000;
     public const TTL_SECONDS = 604800; // 7 days
+    public const IN_PROGRESS_TTL_SECONDS = 60; // short in-flight lease
+    public const STATUS_ACQUIRED = 'acquired';
+    public const STATUS_IN_PROGRESS = 'in_progress';
+    public const STATUS_COMMITTED = 'committed';
 
-    /** @var array<string, int> */
+    /** @var array<string, array{state:'in_progress'|'committed', expires_at:int, token:?string}> */
     private array $memory = [];
     private bool $useWordPressOptions;
 
@@ -62,63 +67,258 @@ final class Paymos_GF_Event_Dedup_Store
     }
 
     /**
-     * Atomically acquire a unique dedup slot for $eventId.
+     * Phase 1: Atomically acquire a short-lived `in_progress` lease for $eventId.
      *
      * Uses add_option(..., '', false) so concurrent requests race on the database UNIQUE
-     * constraint on option_name; only ONE request receives true. Expired slots are reclaimed
-     * atomically via delete_option + add_option.
+     * constraint on option_name; only ONE request receives status='acquired'.
+     *
+     * @return array{status:'acquired'|'in_progress'|'committed', token:?string}
      */
-    public function acquire(string $eventId, ?int $now = null): bool
+    public function acquire_lease(
+        string $eventId,
+        ?int $now = null,
+        int $leaseSeconds = self::IN_PROGRESS_TTL_SECONDS
+    ): array {
+        $ts = $now ?? time();
+        $effectiveLease = max(1, $leaseSeconds);
+        $expiresAt = $ts + $effectiveLease;
+        $key = self::eventOptionKey($eventId);
+        $ownerToken = bin2hex(random_bytes(16));
+
+        if (!$this->useWordPressOptions) {
+            if (isset($this->memory[$key]) && $this->memory[$key]['expires_at'] >= $ts) {
+                $existingState = $this->memory[$key]['state'] === self::STATUS_COMMITTED
+                    ? self::STATUS_COMMITTED
+                    : self::STATUS_IN_PROGRESS;
+
+                return ['status' => $existingState, 'token' => null];
+            }
+
+            $this->memory[$key] = [
+                'state'      => self::STATUS_IN_PROGRESS,
+                'expires_at' => $expiresAt,
+                'token'      => $ownerToken,
+            ];
+            $this->pruneMemoryIfNeeded();
+
+            return ['status' => self::STATUS_ACQUIRED, 'token' => $ownerToken];
+        }
+
+        $encoded = self::encodeRecord(self::STATUS_IN_PROGRESS, $expiresAt, $ownerToken);
+        if (add_option($key, $encoded, '', false)) {
+            $this->trackForCleanup($key, $expiresAt, $ts);
+
+            return ['status' => self::STATUS_ACQUIRED, 'token' => $ownerToken];
+        }
+
+        // Key exists: inspect state & expiry (supporting both structured strings and legacy bare ints).
+        $existing = self::parseStoredRecord(get_option($key, false));
+        if ($existing !== null && $existing['expires_at'] < $ts) {
+            delete_option($key);
+            if (add_option($key, $encoded, '', false)) {
+                $this->trackForCleanup($key, $expiresAt, $ts);
+
+                return ['status' => self::STATUS_ACQUIRED, 'token' => $ownerToken];
+            }
+            $existing = self::parseStoredRecord(get_option($key, false));
+        }
+
+        if ($existing !== null && $existing['state'] === self::STATUS_COMMITTED && $existing['expires_at'] >= $ts) {
+            return ['status' => self::STATUS_COMMITTED, 'token' => null];
+        }
+
+        // Fail closed to in_progress (HTTP 409 retryable) so concurrent or racing deliveries are never dropped.
+        return ['status' => self::STATUS_IN_PROGRESS, 'token' => null];
+    }
+
+    /**
+     * Phase 2: Owner-fenced promotion of an `in_progress` lease to `committed` with the full 7-day TTL.
+     *
+     * Returns false without overwriting if another worker has reclaimed the lease or committed the key.
+     */
+    public function commit(string $eventId, string $ownerToken, ?int $now = null): bool
     {
+        if ($ownerToken === '') {
+            return false;
+        }
         $ts = $now ?? time();
         $expiresAt = $ts + self::TTL_SECONDS;
         $key = self::eventOptionKey($eventId);
 
         if (!$this->useWordPressOptions) {
-            if (isset($this->memory[$key]) && $this->memory[$key] >= $ts) {
+            if (isset($this->memory[$key])) {
+                $existing = $this->memory[$key];
+                if ($existing['state'] === self::STATUS_COMMITTED && $existing['expires_at'] >= $ts) {
+                    return is_string($existing['token']) && hash_equals($existing['token'], $ownerToken);
+                }
+                if (
+                    $existing['state'] === self::STATUS_IN_PROGRESS
+                    && $existing['expires_at'] >= $ts
+                    && (!is_string($existing['token']) || !hash_equals($existing['token'], $ownerToken))
+                ) {
+                    return false;
+                }
+            }
+            $this->memory[$key] = [
+                'state'      => self::STATUS_COMMITTED,
+                'expires_at' => $expiresAt,
+                'token'      => $ownerToken,
+            ];
+            $this->pruneMemoryIfNeeded();
+
+            return true;
+        }
+
+        $existing = self::parseStoredRecord(get_option($key, false));
+        if ($existing !== null) {
+            if ($existing['state'] === self::STATUS_COMMITTED && $existing['expires_at'] >= $ts) {
+                return is_string($existing['token']) && hash_equals($existing['token'], $ownerToken);
+            }
+            if (
+                $existing['state'] === self::STATUS_IN_PROGRESS
+                && $existing['expires_at'] >= $ts
+                && (!is_string($existing['token']) || !hash_equals($existing['token'], $ownerToken))
+            ) {
                 return false;
             }
-            $this->memory[$key] = $expiresAt;
-            if (count($this->memory) > self::MAX_ENTRIES) {
-                asort($this->memory, SORT_NUMERIC);
-                $this->memory = array_slice($this->memory, -self::MAX_ENTRIES, null, true);
-            }
-
-            return true;
         }
 
-        if (add_option($key, $expiresAt, '', false)) {
-            $this->trackForCleanup($key, $expiresAt, $ts);
-
-            return true;
-        }
-
-        // Key exists: check whether it has expired (supporting MySQL string round-trip) and reclaim atomically.
-        $existingExp = self::parsePositiveOptionInt(get_option($key, false));
-        if ($existingExp !== null && $existingExp < $ts) {
+        $encoded = self::encodeRecord(self::STATUS_COMMITTED, $expiresAt, $ownerToken);
+        if (function_exists('update_option')) {
+            update_option($key, $encoded, false);
+        } else {
             delete_option($key);
-            if (add_option($key, $expiresAt, '', false)) {
-                $this->trackForCleanup($key, $expiresAt, $ts);
+            add_option($key, $encoded, '', false);
+        }
+        $this->trackForCleanup($key, $expiresAt, $ts);
 
-                return true;
-            }
+        return true;
+    }
+
+    /**
+     * Backward-compatible single-phase acquire (acquires and commits with full TTL).
+     */
+    public function acquire(string $eventId, ?int $now = null): bool
+    {
+        $lease = $this->acquire_lease($eventId, $now);
+        if ($lease['status'] !== self::STATUS_ACQUIRED || !is_string($lease['token'])) {
+            return false;
         }
 
-        return false;
+        return $this->commit($eventId, $lease['token'], $now);
     }
 
     /**
      * Release $eventId on transient processing failure so Paymos can retry webhook delivery cleanly.
+     *
+     * When $ownerToken is provided, release is strictly owner-fenced: only an `in_progress`
+     * record owned by $ownerToken is deleted (never deletes another worker's lease or a committed record).
      */
-    public function release(string $eventId): void
+    public function release(string $eventId, ?string $ownerToken = null): void
     {
         $key = self::eventOptionKey($eventId);
         if (!$this->useWordPressOptions) {
+            if (!isset($this->memory[$key])) {
+                return;
+            }
+            if ($ownerToken !== null) {
+                $existing = $this->memory[$key];
+                if (
+                    $existing['state'] !== self::STATUS_IN_PROGRESS
+                    || !is_string($existing['token'])
+                    || !hash_equals($existing['token'], $ownerToken)
+                ) {
+                    return;
+                }
+            }
             unset($this->memory[$key]);
 
             return;
         }
-        delete_option($key);
+
+        if ($ownerToken === null) {
+            delete_option($key);
+
+            return;
+        }
+
+        $existing = self::parseStoredRecord(get_option($key, false));
+        if (
+            $existing !== null
+            && $existing['state'] === self::STATUS_IN_PROGRESS
+            && is_string($existing['token'])
+            && hash_equals($existing['token'], $ownerToken)
+        ) {
+            delete_option($key);
+        }
+    }
+
+    private static function encodeRecord(string $state, int $expiresAt, string $ownerToken): string
+    {
+        $prefix = $state === self::STATUS_COMMITTED ? 'c' : 'p';
+
+        return $prefix . ':' . $expiresAt . ':' . $ownerToken;
+    }
+
+    /**
+     * Parse both structured string records ("p:<exp>:<tok>", "c:<exp>:<tok>"), array records,
+     * and legacy bare positive integer/string expiry values (treated as committed).
+     *
+     * @return array{state:'in_progress'|'committed', expires_at:int, token:?string}|null
+     */
+    private static function parseStoredRecord(mixed $raw): ?array
+    {
+        if (is_string($raw)) {
+            if (preg_match('/\A([pc]):([1-9][0-9]{0,17}):([0-9a-f]{32})\z/', $raw, $m) === 1) {
+                $exp = self::parsePositiveOptionInt($m[2]);
+                if ($exp !== null) {
+                    return [
+                        'state'      => $m[1] === 'c' ? self::STATUS_COMMITTED : self::STATUS_IN_PROGRESS,
+                        'expires_at' => $exp,
+                        'token'      => $m[3],
+                    ];
+                }
+            }
+        }
+
+        if (is_array($raw) && isset($raw['state'], $raw['expires_at'])) {
+            $exp = self::parsePositiveOptionInt($raw['expires_at']);
+            if (
+                $exp !== null
+                && ($raw['state'] === self::STATUS_IN_PROGRESS || $raw['state'] === self::STATUS_COMMITTED)
+            ) {
+                $tok = isset($raw['token']) && is_string($raw['token']) && $raw['token'] !== '' ? $raw['token'] : null;
+
+                return [
+                    'state'      => $raw['state'],
+                    'expires_at' => $exp,
+                    'token'      => $tok,
+                ];
+            }
+        }
+
+        $legacyExp = self::parsePositiveOptionInt($raw);
+        if ($legacyExp !== null) {
+            return [
+                'state'      => self::STATUS_COMMITTED,
+                'expires_at' => $legacyExp,
+                'token'      => null,
+            ];
+        }
+
+        return null;
+    }
+
+    private function pruneMemoryIfNeeded(): void
+    {
+        if (count($this->memory) <= self::MAX_ENTRIES) {
+            return;
+        }
+        uasort(
+            $this->memory,
+            static fn(array $a, array $b): int => $a['expires_at'] <=> $b['expires_at']
+        );
+        $this->memory = array_slice($this->memory, -self::MAX_ENTRIES, null, true);
     }
 
     /**
@@ -141,6 +341,11 @@ final class Paymos_GF_Event_Dedup_Store
             $expInt = self::parsePositiveOptionInt($exp);
             if (!is_string($optKey) || $expInt === null || $expInt < $now) {
                 if (is_string($optKey) && str_starts_with($optKey, self::EVENT_OPTION_PREFIX)) {
+                    $live = self::parseStoredRecord(get_option($optKey, false));
+                    if ($live !== null && $live['expires_at'] >= $now) {
+                        $index[$optKey] = $live['expires_at'];
+                        continue;
+                    }
                     delete_option($optKey);
                 }
                 unset($index[$optKey]);
@@ -190,6 +395,7 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
         public const META_AMOUNT = 'paymos_amount';
         public const META_CURRENCY = 'paymos_currency';
         public const META_IS_TEST = 'paymos_is_test';
+        public const META_TERMINAL_ENTRY_REVIEW_NOTED = 'paymos_terminal_entry_review_noted';
         public const INVOICE_MAP_OPTION_PREFIX = 'gf_paymos_inv_';
         public const ENTRY_LOCK_OPTION_PREFIX = 'gf_paymos_lock_';
         public const ENTRY_LOCK_TTL_SECONDS = 30;
@@ -616,6 +822,10 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             if ($webhookSecret !== '') {
                 try {
                     Paymos_GF_Redactor::validateWebhookSecret($webhookSecret);
+                    $whEnv = self::extract_webhook_secret_environment($webhookSecret);
+                    if ($keyMeta !== null && $whEnv !== null && $keyMeta['environment'] !== $whEnv) {
+                        $errors['webhook_secret'] = 'Webhook secret environment (whsec_live_* / whsec_test_*) must match the API key environment.';
+                    }
                 } catch (InvalidArgumentException) {
                     $errors['webhook_secret'] = 'Webhook secret must start with whsec_ without whitespace or controls.';
                 }
@@ -624,6 +834,10 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             if ($previousWebhookSecret !== '') {
                 try {
                     Paymos_GF_Redactor::validateWebhookSecret($previousWebhookSecret);
+                    $prevWhEnv = self::extract_webhook_secret_environment($previousWebhookSecret);
+                    if ($keyMeta !== null && $prevWhEnv !== null && $keyMeta['environment'] !== $prevWhEnv) {
+                        $errors['previous_webhook_secret'] = 'Previous webhook secret environment (whsec_live_* / whsec_test_*) must match the API key environment.';
+                    }
                 } catch (InvalidArgumentException) {
                     $errors['previous_webhook_secret'] = 'Previous webhook secret must start with whsec_ without whitespace or controls.';
                 }
@@ -691,9 +905,37 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                             $field,
                             'API key environment must match the configured API signing secret (live with sk_live_*, test with sk_test_*).'
                         );
+
+                        return;
                     }
                 } catch (InvalidArgumentException) {
                     // Secret format error is reported on the api_secret field.
+                }
+            }
+
+            // Cross-check explicit whsec_live_*/whsec_test_* prefixes against the active api_key environment
+            // while keeping generic unprefixed whsec_* secrets accepted for backward compatibility.
+            foreach (['webhook_secret', 'previous_webhook_secret'] as $whField) {
+                if ($whField === 'previous_webhook_secret' && $this->is_clearing_previous_webhook_secret()) {
+                    continue;
+                }
+                $effectiveWh = $this->resolve_effective_setting_value($whField);
+                if ($effectiveWh === '') {
+                    continue;
+                }
+                try {
+                    Paymos_GF_Redactor::validateWebhookSecret($effectiveWh);
+                    $whEnv = self::extract_webhook_secret_environment($effectiveWh);
+                    if ($whEnv !== null && $meta['environment'] !== $whEnv) {
+                        $this->set_field_error(
+                            $field,
+                            'API key environment must match any explicit whsec_live_* / whsec_test_* webhook secret.'
+                        );
+
+                        return;
+                    }
+                } catch (InvalidArgumentException) {
+                    // Webhook secret format error is reported on its own field.
                 }
             }
         }
@@ -756,22 +998,44 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
          */
         public function validate_webhook_secret_setting($field, mixed $value): void
         {
-            if ($value === null || $value === '') {
-                return;
-            }
-            if (!is_scalar($value)) {
+            if ($value !== null && $value !== '' && !is_scalar($value)) {
                 $this->set_field_error($field, 'Webhook secret must start with whsec_.');
 
                 return;
             }
-            $trimmed = trim((string) $value);
-            if ($trimmed === '') {
+            $submitted = is_scalar($value) ? trim((string) $value) : '';
+            $existing = $this->get_raw_plugin_settings();
+            $effective = $submitted !== ''
+                ? $submitted
+                : (isset($existing['webhook_secret']) && is_string($existing['webhook_secret']) ? trim($existing['webhook_secret']) : '');
+
+            if ($effective === '') {
                 return;
             }
             try {
-                Paymos_GF_Redactor::validateWebhookSecret($trimmed);
+                Paymos_GF_Redactor::validateWebhookSecret($effective);
             } catch (InvalidArgumentException) {
                 $this->set_field_error($field, 'Webhook secret must start with whsec_.');
+
+                return;
+            }
+
+            $whEnv = self::extract_webhook_secret_environment($effective);
+            if ($whEnv !== null) {
+                $effectiveKey = $this->resolve_effective_setting_value('api_key');
+                if ($effectiveKey !== '') {
+                    try {
+                        $keyMeta = Paymos_GF_Redactor::classifyApiKey($effectiveKey);
+                        if ($keyMeta['environment'] !== $whEnv) {
+                            $this->set_field_error(
+                                $field,
+                                'Webhook secret environment must match the Payment API key (whsec_live_* with pk_live_*, whsec_test_* with pk_test_*).'
+                            );
+                        }
+                    } catch (InvalidArgumentException) {
+                        // Key format error is reported on api_key.
+                    }
+                }
             }
         }
 
@@ -780,22 +1044,47 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
          */
         public function validate_previous_webhook_secret_setting($field, mixed $value): void
         {
-            if ($value === null || $value === '') {
+            if ($this->is_clearing_previous_webhook_secret()) {
                 return;
             }
-            if (!is_scalar($value)) {
+            if ($value !== null && $value !== '' && !is_scalar($value)) {
                 $this->set_field_error($field, 'Previous webhook secret must start with whsec_.');
 
                 return;
             }
-            $trimmed = trim((string) $value);
-            if ($trimmed === '') {
+            $submitted = is_scalar($value) ? trim((string) $value) : '';
+            $existing = $this->get_raw_plugin_settings();
+            $effective = $submitted !== ''
+                ? $submitted
+                : (isset($existing['previous_webhook_secret']) && is_string($existing['previous_webhook_secret']) ? trim($existing['previous_webhook_secret']) : '');
+
+            if ($effective === '') {
                 return;
             }
             try {
-                Paymos_GF_Redactor::validateWebhookSecret($trimmed);
+                Paymos_GF_Redactor::validateWebhookSecret($effective);
             } catch (InvalidArgumentException) {
                 $this->set_field_error($field, 'Previous webhook secret must start with whsec_.');
+
+                return;
+            }
+
+            $whEnv = self::extract_webhook_secret_environment($effective);
+            if ($whEnv !== null) {
+                $effectiveKey = $this->resolve_effective_setting_value('api_key');
+                if ($effectiveKey !== '') {
+                    try {
+                        $keyMeta = Paymos_GF_Redactor::classifyApiKey($effectiveKey);
+                        if ($keyMeta['environment'] !== $whEnv) {
+                            $this->set_field_error(
+                                $field,
+                                'Previous webhook secret environment must match the Payment API key (whsec_live_* with pk_live_*, whsec_test_* with pk_test_*).'
+                            );
+                        }
+                    } catch (InvalidArgumentException) {
+                        // Key format error is reported on api_key.
+                    }
+                }
             }
         }
 
@@ -1235,14 +1524,14 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
 
             $dedup = $this->get_dedup_store();
             try {
-                $acquired = $dedup->acquire($eventId, $effectiveNow);
+                $lease = $dedup->acquire_lease($eventId, $effectiveNow);
             } catch (\Throwable) {
                 return $this->finalize_webhook_result(
                     Paymos_GF_Webhook::problemForFailure(500)->toHttpResponse()
                 );
             }
 
-            if (!$acquired) {
+            if ($lease['status'] === Paymos_GF_Event_Dedup_Store::STATUS_COMMITTED) {
                 return $this->finalize_webhook_result(self::json_ok_response([
                     'received'   => true,
                     'duplicate'  => true,
@@ -1251,11 +1540,29 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                 ]));
             }
 
+            if ($lease['status'] === Paymos_GF_Event_Dedup_Store::STATUS_IN_PROGRESS) {
+                return $this->finalize_webhook_result(
+                    Paymos_GF_Problem_Details::create(
+                        409,
+                        'webhook_in_progress',
+                        'Webhook event is currently being processed by another worker; please retry.',
+                        'Conflict'
+                    )->toHttpResponse()
+                );
+            }
+
+            $dedupToken = (string) $lease['token'];
+            $committed = false;
+            $matchedSecret = ($verification['matched_secret_index'] === 1 && $previousSecret !== '' && $previousSecret !== $primarySecret)
+                ? $previousSecret
+                : $primarySecret;
+            $matchedWebhookEnv = self::extract_webhook_secret_environment($matchedSecret);
+
             try {
                 if (str_starts_with($eventType, 'invoice.')) {
-                    $binding = $this->resolve_and_verify_entry_binding($data, $eventType, $settings);
+                    $binding = $this->resolve_and_verify_entry_binding($data, $eventType, $settings, $matchedWebhookEnv);
                     if (!$binding['ok']) {
-                        $dedup->release($eventId);
+                        $dedup->release($eventId, $dedupToken);
 
                         return $this->finalize_webhook_result(
                             Paymos_GF_Webhook::problemForFailure($binding['status'])->toHttpResponse()
@@ -1267,7 +1574,7 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
 
                     $lockToken = $this->acquire_entry_lock($entryId, $effectiveNow);
                     if ($lockToken === null) {
-                        $dedup->release($eventId);
+                        $dedup->release($eventId, $dedupToken);
 
                         return $this->finalize_webhook_result(
                             Paymos_GF_Webhook::problemForFailure(503)->toHttpResponse()
@@ -1278,7 +1585,7 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                         // Reload fresh entry under per-entry lock so concurrent transitions see latest status
                         $freshEntry = $this->load_entry($entryId);
                         if ($freshEntry === null) {
-                            $dedup->release($eventId);
+                            $dedup->release($eventId, $dedupToken);
 
                             return $this->finalize_webhook_result(
                                 Paymos_GF_Webhook::problemForFailure(409)->toHttpResponse()
@@ -1286,6 +1593,9 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                         }
 
                         $action = $this->apply_invoice_event_to_entry($freshEntry, $eventType, $invoiceId, $data);
+                        $dedup->commit($eventId, $dedupToken, $effectiveNow);
+                        $committed = true;
+
                         $updatedEntry = $this->load_entry($entryId) ?? $freshEntry;
 
                         if (function_exists('do_action')) {
@@ -1308,11 +1618,24 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                     }
                 }
 
+                // Non-invoice Paymos events (withdrawal.*, payment_channel.*) MUST enforce strict
+                // boolean data.is_test and explicit whsec_live_*/whsec_test_* parity against the
+                // active api_key environment BEFORE invoking do_action() or committing dedup.
+                if (!self::has_valid_active_environment($data, $settings, $matchedWebhookEnv)) {
+                    $dedup->release($eventId, $dedupToken);
+
+                    return $this->finalize_webhook_result(
+                        Paymos_GF_Webhook::problemForFailure(409)->toHttpResponse()
+                    );
+                }
+
                 // Non-invoice Paymos events (withdrawal.*, payment_channel.*) are verified,
                 // deduplicated, and surfaced to WordPress hooks cleanly.
                 if (function_exists('do_action')) {
                     do_action('gravityforms_paymos_webhook_event', $event, null);
                 }
+                $dedup->commit($eventId, $dedupToken, $effectiveNow);
+                $committed = true;
 
                 return $this->finalize_webhook_result(self::json_ok_response([
                     'received'   => true,
@@ -1321,10 +1644,12 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                     'event_type' => $eventType,
                 ]));
             } catch (\Throwable) {
-                try {
-                    $dedup->release($eventId);
-                } catch (\Throwable) {
-                    // Fail safely without leaking exception details.
+                if (!$committed) {
+                    try {
+                        $dedup->release($eventId, $dedupToken);
+                    } catch (\Throwable) {
+                        // Fail safely without leaking exception details.
+                    }
                 }
 
                 return $this->finalize_webhook_result(
@@ -1352,8 +1677,12 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
          * @param array<string, mixed> $settings
          * @return array{ok:bool, status:int, entry?:array<string, mixed>, invoice_id?:string}
          */
-        private function resolve_and_verify_entry_binding(array $data, string $eventType, array $settings): array
-        {
+        private function resolve_and_verify_entry_binding(
+            array $data,
+            string $eventType,
+            array $settings,
+            ?string $matchedWebhookEnv = null
+        ): array {
             $rawInvoiceId = isset($data['invoice_id']) && is_string($data['invoice_id'])
                 ? trim($data['invoice_id'])
                 : '';
@@ -1380,20 +1709,8 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                 return ['ok' => false, 'status' => 409];
             }
 
-            // 2. Require strict bool data.is_test matching active api_key environment
-            if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
-                return ['ok' => false, 'status' => 409];
-            }
-            $configuredApiKey = isset($settings['api_key']) && is_string($settings['api_key'])
-                ? trim($settings['api_key'])
-                : '';
-            try {
-                $activeKeyMeta = Paymos_GF_Redactor::classifyApiKey($configuredApiKey);
-            } catch (InvalidArgumentException) {
-                return ['ok' => false, 'status' => 409];
-            }
-            $activeIsTest = ($activeKeyMeta['environment'] === 'sandbox');
-            if ($data['is_test'] !== $activeIsTest) {
+            // 2. Require strict bool data.is_test (and explicit whsec_* prefix) matching active api_key environment
+            if (!self::has_valid_active_environment($data, $settings, $matchedWebhookEnv)) {
                 return ['ok' => false, 'status' => 409];
             }
 
@@ -1484,9 +1801,9 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             }
 
             // 6. On invoice.paid / invoice.paid_over, REQUIRE stored amount/currency AND strict string order.amount/currency match
+            $storedCurrency = $this->get_entry_meta_string($targetEntryId, self::META_CURRENCY);
+            $storedAmount = $this->get_entry_meta_string($targetEntryId, self::META_AMOUNT);
             if ($eventType === 'invoice.paid' || $eventType === 'invoice.paid_over') {
-                $storedCurrency = $this->get_entry_meta_string($targetEntryId, self::META_CURRENCY);
-                $storedAmount = $this->get_entry_meta_string($targetEntryId, self::META_AMOUNT);
                 if ($storedCurrency === '' || $storedAmount === '') {
                     return ['ok' => false, 'status' => 409];
                 }
@@ -1510,12 +1827,141 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                 }
             }
 
+            // 7. Reverse-verify terminal invoice.* events (NOT invoice.paid_late) via GET /v1/invoices/{id}
+            //    before mutating entry state.
+            $terminalExpectedStatuses = [
+                'invoice.paid'      => 'paid',
+                'invoice.paid_over' => 'paid_over',
+                'invoice.underpaid' => 'underpaid',
+                'invoice.expired'   => 'expired',
+                'invoice.cancelled' => 'cancelled',
+            ];
+            if (isset($terminalExpectedStatuses[$eventType])) {
+                $reverseResult = $this->reverse_verify_terminal_invoice(
+                    $invoiceId,
+                    $terminalExpectedStatuses[$eventType],
+                    $data['is_test'],
+                    $wireProjectId,
+                    $storedExternalOrderId,
+                    $storedAmount,
+                    $storedCurrency
+                );
+                if (!$reverseResult['ok']) {
+                    return ['ok' => false, 'status' => $reverseResult['status']];
+                }
+            }
+
             return [
                 'ok'         => true,
                 'status'     => 200,
                 'entry'      => $entry,
                 'invoice_id' => $invoiceId,
             ];
+        }
+
+        /**
+         * Reverse-verify a terminal invoice.* webhook against GET /v1/invoices/{id}.
+         *
+         * Fails closed with HTTP 503/500 on transient API or configuration failures, and rejects
+         * authoritative mismatches or deterministic 4xx rejections with HTTP 409.
+         *
+         * @return array{ok:bool, status:int}
+         */
+        private function reverse_verify_terminal_invoice(
+            string $invoiceId,
+            string $expectedStatus,
+            bool $expectedIsTest,
+            string $expectedProjectId,
+            string $storedExternalOrderId,
+            string $storedAmount,
+            string $storedCurrency
+        ): array {
+            try {
+                $client = $this->get_api_client();
+            } catch (\Throwable) {
+                return ['ok' => false, 'status' => 500];
+            }
+
+            if ($client === null) {
+                return ['ok' => false, 'status' => 503];
+            }
+
+            try {
+                $authoritative = $client->getInvoice($invoiceId);
+            } catch (Paymos_GF_Api_Exception $e) {
+                $httpStatus = $e->getHttpStatus();
+                if (in_array($httpStatus, [400, 403, 404, 410], true)) {
+                    return ['ok' => false, 'status' => 409];
+                }
+
+                return ['ok' => false, 'status' => 503];
+            } catch (\Throwable) {
+                return ['ok' => false, 'status' => 503];
+            }
+
+            $authInvoiceId = isset($authoritative['invoice_id']) && is_string($authoritative['invoice_id'])
+                ? trim($authoritative['invoice_id'])
+                : '';
+            if ($authInvoiceId === '' || !hash_equals($invoiceId, $authInvoiceId)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            $authStatus = isset($authoritative['status']) && is_string($authoritative['status'])
+                ? trim($authoritative['status'])
+                : '';
+            if ($authStatus === '' || !hash_equals($expectedStatus, $authStatus)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            if (
+                !array_key_exists('is_test', $authoritative)
+                || !is_bool($authoritative['is_test'])
+                || $authoritative['is_test'] !== $expectedIsTest
+            ) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            $authProjectId = isset($authoritative['project_id']) && is_string($authoritative['project_id'])
+                ? trim($authoritative['project_id'])
+                : '';
+            if ($authProjectId === '' || !hash_equals($expectedProjectId, $authProjectId)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            if (!isset($authoritative['order']) || !is_array($authoritative['order'])) {
+                return ['ok' => false, 'status' => 409];
+            }
+            $authOrder = $authoritative['order'];
+
+            if ($storedExternalOrderId !== '') {
+                $authExternalId = isset($authOrder['external_id']) && is_string($authOrder['external_id'])
+                    ? trim($authOrder['external_id'])
+                    : '';
+                if ($authExternalId === '' || !hash_equals($storedExternalOrderId, $authExternalId)) {
+                    return ['ok' => false, 'status' => 409];
+                }
+            }
+
+            $authAmount = isset($authOrder['amount']) && is_string($authOrder['amount'])
+                ? trim($authOrder['amount'])
+                : '';
+            $authCurrency = isset($authOrder['currency']) && is_string($authOrder['currency'])
+                ? strtoupper(trim($authOrder['currency']))
+                : '';
+
+            if ($authAmount === '' || $authCurrency === '' || !Paymos_GF_Catalog::isSupportedCurrency($authCurrency)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            if ($storedCurrency !== '' && !hash_equals(strtoupper($storedCurrency), $authCurrency)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            if ($storedAmount !== '' && !Paymos_GF_Validation::decimalStringsEqual($authAmount, $storedAmount)) {
+                return ['ok' => false, 'status' => 409];
+            }
+
+            return ['ok' => true, 'status' => 200];
         }
 
         /**
@@ -1532,9 +1978,40 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             array $data
         ): ?array {
             $entryId = (int) $entry['id'];
+            $entryStatus = strtolower(trim((string) ($entry['status'] ?? 'active')));
             $currentStatus = strtolower(trim((string) ($entry['payment_status'] ?? '')));
             $storedAmount = $this->get_entry_meta_string($entryId, self::META_AMOUNT);
             $amountFloat = $storedAmount !== '' ? (float) $storedAmount : (float) ($entry['payment_amount'] ?? 0);
+
+            if (in_array($entryStatus, ['trash', 'spam'], true)) {
+                if ($eventType === 'invoice.paid' || $eventType === 'invoice.paid_over') {
+                    if ($currentStatus === 'paid') {
+                        return null;
+                    }
+
+                    $alreadyNoted = $this->get_entry_meta_string($entryId, self::META_TERMINAL_ENTRY_REVIEW_NOTED);
+                    if ($alreadyNoted === '' || !hash_equals($alreadyNoted, $invoiceId)) {
+                        $this->add_note(
+                            $entryId,
+                            'Paymos received ' . $eventType . ' for ' . $entryStatus
+                            . ' entry; manual review required (entry not marked paid). Invoice ID: ' . $invoiceId
+                        );
+                        $this->store_entry_meta($entryId, self::META_TERMINAL_ENTRY_REVIEW_NOTED, $invoiceId);
+                    }
+
+                    return [
+                        'type'          => 'add_note',
+                        'entry_id'      => $entryId,
+                        'event_type'    => $eventType,
+                        'entry_status'  => $entryStatus,
+                        'manual_review' => true,
+                    ];
+                }
+
+                // Ignore fail_payment() (expired/underpaid/cancelled), paid_late, and progress events
+                // when the Gravity Forms entry is trashed or marked as spam.
+                return null;
+            }
 
             if ($eventType === 'invoice.paid' || $eventType === 'invoice.paid_over') {
                 if ($currentStatus === 'paid') {
@@ -1544,6 +2021,24 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
                         'amount'         => $amountFloat,
                         'already_paid'   => true,
                     ];
+                }
+                if (in_array($currentStatus, ['refunded', 'voided', 'failed', 'cancelled'], true)) {
+                    if (in_array($currentStatus, ['failed', 'cancelled'], true)) {
+                        $this->add_note(
+                            $entryId,
+                            'Paymos received ' . $eventType . ' for terminal (' . $currentStatus
+                            . ') entry; manual review required (entry not reopened). Invoice ID: ' . $invoiceId
+                        );
+
+                        return [
+                            'type'          => 'add_note',
+                            'entry_id'      => $entryId,
+                            'event_type'    => $eventType,
+                            'manual_review' => true,
+                        ];
+                    }
+
+                    return null;
                 }
 
                 $note = $eventType === 'invoice.paid_over'
@@ -1565,7 +2060,7 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             }
 
             if (in_array($eventType, ['invoice.expired', 'invoice.underpaid', 'invoice.cancelled'], true)) {
-                if ($currentStatus === 'paid' || $currentStatus === 'failed') {
+                if (in_array($currentStatus, ['paid', 'failed', 'cancelled', 'refunded', 'voided'], true)) {
                     return null;
                 }
 
@@ -1597,14 +2092,16 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             }
 
             if (in_array($eventType, ['invoice.confirming', 'invoice.awaiting_payment', 'invoice.underpaid_waiting'], true)) {
-                if ($currentStatus !== 'paid') {
-                    $statusLabel = match ($eventType) {
-                        'invoice.confirming'        => 'confirming on-chain',
-                        'invoice.underpaid_waiting' => 'partially paid, awaiting remaining balance',
-                        default                     => 'awaiting payment',
-                    };
-                    $this->add_note($entryId, 'Paymos invoice status: ' . $statusLabel . '. Invoice ID: ' . $invoiceId);
+                if (in_array($currentStatus, ['paid', 'failed', 'cancelled', 'refunded', 'voided'], true)) {
+                    return null;
                 }
+
+                $statusLabel = match ($eventType) {
+                    'invoice.confirming'        => 'confirming on-chain',
+                    'invoice.underpaid_waiting' => 'partially paid, awaiting remaining balance',
+                    default                     => 'awaiting payment',
+                };
+                $this->add_note($entryId, 'Paymos invoice status: ' . $statusLabel . '. Invoice ID: ' . $invoiceId);
 
                 return ['type' => 'add_note', 'entry_id' => $entryId, 'event_type' => $eventType];
             }
@@ -1775,6 +2272,69 @@ if (class_exists('GFPaymentAddOn') && !class_exists('GF_Paymos_AddOn', false)) {
             $stored = $this->get_raw_plugin_settings();
 
             return isset($stored[$fieldName]) && is_string($stored[$fieldName]) ? trim($stored[$fieldName]) : '';
+        }
+
+        private function is_clearing_previous_webhook_secret(): bool
+        {
+            if (method_exists($this, 'get_posted_settings')) {
+                $posted = $this->get_posted_settings();
+                if (is_array($posted) && !empty($posted['clear_previous_webhook_secret'])) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /**
+         * Detect an explicit environment prefix on a Paymos webhook secret.
+         *
+         * Returns 'live' for whsec_live_*, 'sandbox' for whsec_test_*, or null for
+         * generic unprefixed whsec_* secrets (accepted for backward compatibility).
+         *
+         * @return 'live'|'sandbox'|null
+         */
+        private static function extract_webhook_secret_environment(string $secret): ?string
+        {
+            if (str_starts_with($secret, 'whsec_live_')) {
+                return 'live';
+            }
+            if (str_starts_with($secret, 'whsec_test_')) {
+                return 'sandbox';
+            }
+
+            return null;
+        }
+
+        /**
+         * Verify strict boolean data.is_test (and any explicit whsec_live_ or whsec_test_ prefix)
+         * against the active configured api_key environment.
+         *
+         * @param array<string, mixed> $data
+         * @param array<string, mixed> $settings
+         */
+        private static function has_valid_active_environment(
+            array $data,
+            array $settings,
+            ?string $matchedWebhookEnv = null
+        ): bool {
+            if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
+                return false;
+            }
+            $configuredApiKey = isset($settings['api_key']) && is_string($settings['api_key'])
+                ? trim($settings['api_key'])
+                : '';
+            try {
+                $activeKeyMeta = Paymos_GF_Redactor::classifyApiKey($configuredApiKey);
+            } catch (InvalidArgumentException) {
+                return false;
+            }
+            if ($matchedWebhookEnv !== null && $activeKeyMeta['environment'] !== $matchedWebhookEnv) {
+                return false;
+            }
+            $activeIsTest = ($activeKeyMeta['environment'] === 'sandbox');
+
+            return $data['is_test'] === $activeIsTest;
         }
 
         private static function parseStoredTolerance(mixed $raw): ?int
